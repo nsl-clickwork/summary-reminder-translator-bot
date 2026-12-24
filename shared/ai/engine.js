@@ -24,6 +24,43 @@ function getOpenAI() {
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
+// gpt-oss models think before they answer, and the thinking counts towards max_tokens.
+// With a small limit the answer comes back empty or cut, still with HTTP 200.
+const MAX_TOKENS = 2048;
+
+// Asks the models one after the other until one gives a complete answer.
+// Returns the longest cut answer if none is complete, or '' if there is none.
+async function askModels(messages, temperature, pauseMs) {
+    const ai = getOpenAI();
+    let longestCut = '';
+
+    for (let i = 0; i < MODELS.length; i++) {
+        const model = MODELS[i];
+        try {
+            const response = await ai.chat.completions.create({
+                model,
+                messages,
+                temperature,
+                max_tokens: MAX_TOKENS,
+                ...(model.includes('gpt-oss') ? { reasoning_effort: 'low' } : {})
+            });
+
+            const choice = response?.choices?.[0];
+            const content = (choice?.message?.content || '').trim();
+            if (content && choice.finish_reason !== 'length') return content;
+
+            if (content.length > longestCut.length) longestCut = content;
+            console.warn(`[AI Engine] Model ${model} gave ${content ? 'a cut' : 'an empty'} answer (finish_reason: ${choice?.finish_reason}). Trying fallback...`);
+        } catch (error) {
+            console.warn(`[AI Engine] Model ${model} failed (${error.status || error.message}). Trying fallback...`);
+        }
+        // Brief pause before the next model to respect rate limits
+        if (i < MODELS.length - 1) await sleep(pauseMs);
+    }
+
+    return longestCut;
+}
+
 async function summarizeText(text) {
     if (!text || text.trim() === '') return '';
 
@@ -33,32 +70,11 @@ async function summarizeText(text) {
         cleanedText = '...[older messages truncated for brevity]...\n' + cleanedText.slice(cleanedText.length - 14000);
     }
 
-    const ai = getOpenAI();
-
-    for (let i = 0; i < MODELS.length; i++) {
-        const model = MODELS[i];
-        try {
-            const response = await ai.chat.completions.create({
-                model: model,
-                messages: [
-                    { role: 'system', content: 'You are an Executive Assistant. Summarize the given chat logs concisely in English with Key Decisions and Action Items.' },
-                    { role: 'user', content: cleanedText }
-                ],
-                temperature: 0.3,
-                max_tokens: 1024
-            });
-
-            if (response && response.choices && response.choices[0] && response.choices[0].message) {
-                return response.choices[0].message.content;
-            }
-        } catch (error) {
-            console.warn(`[AI Engine] Model ${model} failed (${error.status || error.message}). Attempting fallback...`);
-            // Brief pause before trying fallback model to respect rate limits
-            if (i < MODELS.length - 1) {
-                await sleep(2000);
-            }
-        }
-    }
+    const summary = await askModels([
+        { role: 'system', content: 'You are an Executive Assistant. Summarize the given chat logs concisely in English with Key Decisions and Action Items.' },
+        { role: 'user', content: cleanedText }
+    ], 0.3, 2000);
+    if (summary) return summary;
 
     console.error('[AI Engine] All AI models failed to summarize.');
     return '*Không có cập nhật kinh doanh đáng chú ý hoặc AI đang tạm thời đạt giới hạn tần suất.*';
@@ -67,37 +83,14 @@ async function summarizeText(text) {
 async function translateText(text, targetLang) {
     if (!text || text.trim() === '') return '';
 
-    const ai = getOpenAI();
-
-    for (let i = 0; i < MODELS.length; i++) {
-        const model = MODELS[i];
-        try {
-            const response = await ai.chat.completions.create({
-                model: model,
-                messages: [
-                    {
-                        role: "system",
-                        content: `You are a professional translator for a corporate environment. Translate the given text to ${targetLang}. Preserve the original tone and formatting. Do not add any conversational text, just output the translation.`
-                    },
-                    {
-                        role: "user",
-                        content: text
-                    }
-                ],
-                temperature: 0.1,
-                max_tokens: 1024,
-            });
-
-            if (response && response.choices && response.choices[0] && response.choices[0].message) {
-                return response.choices[0].message.content.trim();
-            }
-        } catch (error) {
-            console.warn(`[AI Engine] Translate with ${model} failed (${error.status || error.message}). Trying fallback...`);
-            if (i < MODELS.length - 1) {
-                await sleep(1500);
-            }
-        }
-    }
+    const translation = await askModels([
+        {
+            role: 'system',
+            content: `You are a professional translator for a corporate environment. Translate the given text to ${targetLang}. Preserve the original tone and formatting. Do not add any conversational text, just output the translation.`
+        },
+        { role: 'user', content: text }
+    ], 0.1, 1500);
+    if (translation) return translation;
 
     throw new Error('All AI models failed during translation.');
 }
